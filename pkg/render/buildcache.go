@@ -5,7 +5,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -47,8 +49,43 @@ type probe struct {
 
 type cachedBuild struct {
 	probes  []probe
-	objs    []byte   // JSON, so every user gets its own copy
+	objs    []model.Object
 	origins []string // relative to the root; "" when unknown
+}
+
+// cloneObjects isolates both the stored render and each cache hit. Copy the
+// YAML containers directly so numbers keep their original types and precision.
+func cloneObjects(objs []model.Object) []model.Object {
+	out := slices.Clone(objs)
+	for i, obj := range out {
+		out[i] = cloneFields(obj)
+	}
+	return out
+}
+
+func cloneFields[K comparable](fields map[K]any) map[K]any {
+	out := maps.Clone(fields)
+	for k, v := range out {
+		out[k] = cloneValue(v)
+	}
+	return out
+}
+
+func cloneValue(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		return cloneFields(x)
+	case map[any]any:
+		return cloneFields(x)
+	case []any:
+		out := slices.Clone(x)
+		for i, item := range out {
+			out[i] = cloneValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func overlayKey(relDir string, ov overlay) string {
@@ -71,10 +108,6 @@ next:
 				continue next
 			}
 		}
-		var objs []model.Object
-		if err := json.Unmarshal(e.objs, &objs); err != nil {
-			continue
-		}
 		origins := make([]string, len(e.origins))
 		for i, o := range e.origins {
 			if o != "" {
@@ -84,7 +117,7 @@ next:
 		c.mu.Lock()
 		c.hits++
 		c.mu.Unlock()
-		return objs, origins, true
+		return cloneObjects(e.objs), origins, true
 	}
 	return nil, nil, false
 }
@@ -97,11 +130,7 @@ func (c *BuildCache) store(root, dir string, ov overlay, rec *recorder, objs []m
 	if err != nil || !rec.cacheable {
 		return
 	}
-	b, err := json.Marshal(objs)
-	if err != nil {
-		return
-	}
-	e := &cachedBuild{probes: rec.probes, objs: b, origins: make([]string, len(origins))}
+	e := &cachedBuild{probes: rec.probes, objs: cloneObjects(objs), origins: make([]string, len(origins))}
 	for i, o := range origins {
 		if o == "" {
 			continue
@@ -227,7 +256,7 @@ func WithBuildCache(c *BuildCache) Option { return func(r *renderer) { r.builds 
 // cachedChart is one rendered release. A chart is immutable at the revision
 // its source resolved to, so the key alone decides whether it can be reused.
 type cachedChart struct {
-	objs     []byte
+	objs     []model.Object
 	contract *model.Contract
 	notes    []string
 	unstable []string
@@ -251,31 +280,27 @@ func (c *BuildCache) chart(key string) ([]model.Object, *model.Contract, []strin
 	}
 	c.mu.Lock()
 	e := c.charts[key]
-	c.mu.Unlock()
 	if e == nil {
+		c.mu.Unlock()
 		return nil, nil, nil, nil, false
 	}
-	var objs []model.Object
-	if err := json.Unmarshal(e.objs, &objs); err != nil {
-		return nil, nil, nil, nil, false
-	}
-	c.mu.Lock()
 	c.hits++
 	c.mu.Unlock()
-	return objs, e.contract, append([]string(nil), e.notes...), append([]string(nil), e.unstable...), true
+	return cloneObjects(e.objs), e.contract, append([]string(nil), e.notes...), append([]string(nil), e.unstable...), true
 }
 
 func (c *BuildCache) storeChart(key string, objs []model.Object, contract *model.Contract, notes, unstable []string) {
 	if c == nil {
 		return
 	}
+	var entry *cachedChart
+	if key != "" {
+		entry = &cachedChart{objs: cloneObjects(objs), contract: contract, notes: append([]string(nil), notes...), unstable: append([]string(nil), unstable...)}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.misses++
-	if key == "" {
-		return
-	}
-	if b, err := json.Marshal(objs); err == nil {
-		c.charts[key] = &cachedChart{objs: b, contract: contract, notes: append([]string(nil), notes...), unstable: append([]string(nil), unstable...)}
+	if entry != nil {
+		c.charts[key] = entry
 	}
 }

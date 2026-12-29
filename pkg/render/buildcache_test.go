@@ -2,10 +2,10 @@ package render
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/phoban01/fluxlint/pkg/config"
@@ -35,8 +35,9 @@ func cacheRepo(t *testing.T) string {
 		"shared/ns.yaml":       "apiVersion: v1\nkind: Namespace\nmetadata: {name: shared}\n",
 		// b: generated kustomization
 		"b/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: b, namespace: shared}\n",
-		// c: untouched throughout
-		"c/cm.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: shared}\n",
+		// c: untouched throughout, with an integer to catch type changes on cache hits
+		"c/cm.yaml":     "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: c, namespace: shared}\n",
+		"c/deploy.yaml": "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: c, namespace: shared}\nspec: {replicas: 3}\n",
 	}
 	for name, content := range files {
 		writeFile(t, root, name, content)
@@ -113,15 +114,37 @@ func TestBuildCacheIsInvisible(t *testing.T) {
 			change(t, second)
 			got := renderAll(t, second, cache)
 			want := renderAll(t, second, nil)
-			g, _ := json.Marshal(got)
-			w, _ := json.Marshal(want)
-			if string(g) != string(w) {
-				t.Errorf("cached render differs from a fresh one:\n got %s\nwant %s", g, w)
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("cached render differs from a fresh one:\n got %#v\nwant %#v", got, want)
 			}
 			if hits, _ := cache.Stats(); hits != wantHits[name] {
 				t.Errorf("%d builds reused, want %d", hits, wantHits[name])
 			}
 		})
+	}
+}
+
+func TestChartCachePreservesValues(t *testing.T) {
+	cache := NewBuildCache()
+	objects := func() []model.Object {
+		return []model.Object{{"items": []any{map[string]any{"id": int64(1<<53 + 1), "weight": 1.5}}}}
+	}
+	mutate := func(objs []model.Object) {
+		items := objs[0]["items"].([]any)
+		items[0].(map[string]any)["id"] = 0
+		items[0] = nil
+		delete(objs[0], "items")
+		objs[0] = nil
+	}
+	input := objects()
+	cache.storeChart("chart", input, nil, nil, nil)
+	mutate(input)
+	for range 2 {
+		got, _, _, _, ok := cache.chart("chart")
+		if !ok || !reflect.DeepEqual(got, objects()) {
+			t.Fatalf("cached chart changed: %#v", got)
+		}
+		mutate(got)
 	}
 }
 
